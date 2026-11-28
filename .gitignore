@@ -1,0 +1,6 @@
+*.exe
+clients.json
+clients.json.*.tmp
+Northrend.png
+bin/
+obj/
