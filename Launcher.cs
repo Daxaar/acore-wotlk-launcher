@@ -5,6 +5,10 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
 using System.Linq;
+using System.Globalization;
+using System.Net.Sockets;
+using System.Text.RegularExpressions;
+using System.Threading.Tasks;
 using System.Reflection;
 using System.Text;
 using System.Web.Script.Serialization;
@@ -64,6 +68,13 @@ namespace WrathLauncher
             return relative.IsAbsoluteUri ? full : Uri.UnescapeDataString(relative.ToString()).Replace('/', '\\');
         }
 
+        internal string AddOnsFolder(Client client)
+        {
+            string folder = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(Resolve(client.Path)), "Interface", "AddOns");
+            if (!Directory.Exists(folder)) throw new DirectoryNotFoundException("This client's AddOns folder was not found." + Environment.NewLine + folder);
+            return folder;
+        }
+
         internal Process Launch(Client client)
         {
             string executable = Resolve(client.Path);
@@ -75,6 +86,105 @@ namespace WrathLauncher
                 UseShellExecute = false
             });
         }
+    }
+
+    internal sealed class RealmEndpoint
+    {
+        private static readonly Regex Directive = new Regex(
+            @"^\s*set\s+realmlist\s+(?:""([^""]+)""|([^#;\s]+))\s*(?:(?:#|;|//).*)?$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        internal string Host;
+        internal int Port;
+        internal string Address
+        {
+            get { return (Host.Contains(":") ? "[" + Host + "]" : Host) + ":" + Port; }
+        }
+
+        internal static RealmEndpoint Read(string clientFolder)
+        {
+            string root = Path.Combine(clientFolder, "realmlist.wtf");
+            if (File.Exists(root)) return ReadFile(root);
+
+            string data = Path.Combine(clientFolder, "Data");
+            if (!Directory.Exists(data)) return null;
+            var endpoints = Directory.EnumerateDirectories(data)
+                .Where(folder => Regex.IsMatch(Path.GetFileName(folder), @"^[a-zA-Z]{4}$"))
+                .Select(folder => Path.Combine(folder, "realmlist.wtf"))
+                .Where(File.Exists).Select(ReadFile).Where(endpoint => endpoint != null)
+                .GroupBy(endpoint => endpoint.Address, StringComparer.OrdinalIgnoreCase)
+                .Select(group => group.First()).Take(2).ToArray();
+            if (endpoints.Length > 1)
+                throw new InvalidDataException("The client's locale realmlists specify different servers.");
+            return endpoints.FirstOrDefault();
+        }
+
+        private static RealmEndpoint ReadFile(string path)
+        {
+            RealmEndpoint endpoint = null;
+            foreach (string line in File.ReadLines(path))
+            {
+                Match match = Directive.Match(line);
+                if (match.Success) endpoint = Parse(match.Groups[1].Success ? match.Groups[1].Value : match.Groups[2].Value);
+            }
+            return endpoint;
+        }
+
+        internal static RealmEndpoint Parse(string value)
+        {
+            string host = value.Trim(), port = "3724";
+            if (host.StartsWith("[", StringComparison.Ordinal))
+            {
+                int end = host.IndexOf(']');
+                if (end < 0 || (end + 1 < host.Length && host[end + 1] != ':'))
+                    throw new InvalidDataException("Invalid realmlist server address.");
+                if (end + 1 < host.Length) port = host.Substring(end + 2);
+                host = host.Substring(1, end - 1);
+            }
+            else
+            {
+                int colon = host.IndexOf(':');
+                if (colon >= 0 && colon == host.LastIndexOf(':'))
+                {
+                    port = host.Substring(colon + 1);
+                    host = host.Substring(0, colon);
+                }
+            }
+
+            int number;
+            if (Uri.CheckHostName(host) == UriHostNameType.Unknown ||
+                !Int32.TryParse(port, NumberStyles.None, CultureInfo.InvariantCulture, out number) ||
+                number < 1 || number > 65535)
+                throw new InvalidDataException("Invalid realmlist server address or port.");
+            return new RealmEndpoint { Host = host, Port = number };
+        }
+
+        internal async Task<bool> IsReachable()
+        {
+            using (var client = new TcpClient())
+            {
+                try
+                {
+                    Task connect = client.ConnectAsync(Host, Port);
+                    if (await Task.WhenAny(connect, Task.Delay(2000)).ConfigureAwait(false) != connect)
+                    {
+                        connect.ContinueWith(task => { var error = task.Exception; },
+                            TaskContinuationOptions.OnlyOnFaulted);
+                        return false;
+                    }
+                    await connect.ConfigureAwait(false);
+                    return true;
+                }
+                catch (SocketException) { return false; }
+                catch (ArgumentException) { return false; }
+            }
+        }
+    }
+
+    internal sealed class RealmStatus
+    {
+        internal string Text;
+        internal string Detail;
     }
 
     internal sealed class Artwork : Control
@@ -130,12 +240,16 @@ namespace WrathLauncher
         private readonly Label details = new Label();
         private readonly Label status = new Label();
         private readonly Button launch, edit, remove;
+        private readonly System.Windows.Forms.Timer realmTimer = new System.Windows.Forms.Timer { Interval = 30000 };
+        private Dictionary<Client, RealmStatus> realms = new Dictionary<Client, RealmStatus>();
+        private bool checkingRealms;
 
         internal LauncherForm(ClientStore store)
         {
             this.store = store;
             clients = store.Read();
             Text = "WoW Launcher";
+            Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
             StartPosition = FormStartPosition.CenterScreen;
             ClientSize = new Size(1020, 600);
             MinimumSize = new Size(900, 500);
@@ -168,7 +282,26 @@ namespace WrathLauncher
             list.ItemHeight = 34;
             list.DrawItem += DrawClient;
             list.SelectedIndexChanged += delegate { UpdateSelection(); };
-            list.DoubleClick += delegate { LaunchSelected(); };
+            list.MouseClick += delegate(object sender, MouseEventArgs e)
+            {
+                int index = list.IndexFromPoint(e.Location);
+                if (e.Button == MouseButtons.Left && index >= 0 &&
+                    AddOnsButtonBounds(list.GetItemRectangle(index)).Contains(e.Location))
+                    OpenAddOns((Client)list.Items[index]);
+            };
+            list.MouseDoubleClick += delegate(object sender, MouseEventArgs e)
+            {
+                int index = list.IndexFromPoint(e.Location);
+                if (e.Button == MouseButtons.Left && index >= 0 &&
+                    !AddOnsButtonBounds(list.GetItemRectangle(index)).Contains(e.Location))
+                    LaunchSelected();
+            };
+            list.KeyDown += delegate(object sender, KeyEventArgs e)
+            {
+                if (!e.Control || e.KeyCode != Keys.O || list.SelectedItem == null) return;
+                e.SuppressKeyPress = true;
+                OpenAddOns((Client)list.SelectedItem);
+            };
             side.Controls.Add(list, 0, 2);
 
             details.Dock = DockStyle.Fill;
@@ -201,6 +334,9 @@ namespace WrathLauncher
             layout.Controls.Add(new Artwork { Dock = DockStyle.Fill, Margin = Padding.Empty }, 1, 0);
             Controls.Add(layout);
             RefreshClients(0);
+            Shown += delegate { realmTimer.Start(); RefreshRealms(); };
+            realmTimer.Tick += delegate { RefreshRealms(); };
+            FormClosed += delegate { realmTimer.Dispose(); };
         }
 
         private static Button Action(string caption, EventHandler click)
@@ -218,10 +354,45 @@ namespace WrathLauncher
             bool selected = (e.State & DrawItemState.Selected) != 0;
             using (var background = new SolidBrush(selected ? Color.FromArgb(57, 75, 100) : Field))
                 e.Graphics.FillRectangle(background, e.Bounds);
-            var text = Rectangle.Inflate(e.Bounds, -12, 0);
+            Rectangle button = AddOnsButtonBounds(e.Bounds);
+            var client = (Client)list.Items[e.Index];
+            RealmStatus realm;
+            string label = realms.TryGetValue(client, out realm) ? realm.Text : "Checking...";
+            int statusWidth = TextRenderer.MeasureText(label, Font).Width + 4;
+            var statusBounds = Rectangle.FromLTRB(button.Left - 8 - statusWidth, e.Bounds.Top, button.Left - 8, e.Bounds.Bottom);
+            var text = Rectangle.FromLTRB(e.Bounds.Left + 12, e.Bounds.Top, statusBounds.Left - 6, e.Bounds.Bottom);
+            Color color = label == "Online" ? Color.PaleGreen : label == "Offline" ? Color.LightSalmon : Muted;
+            TextRenderer.DrawText(e.Graphics, label, Font, statusBounds, color,
+                TextFormatFlags.VerticalCenter | TextFormatFlags.Right);
+            using (var fill = new SolidBrush(Field))
+            using (var border = new Pen(Color.FromArgb(89, 110, 136)))
+            {
+                e.Graphics.FillRectangle(fill, button);
+                e.Graphics.DrawRectangle(border, button.X, button.Y, button.Width - 1, button.Height - 1);
+            }
+            TextRenderer.DrawText(e.Graphics, "AddOns", Font, button, Ink,
+                                  TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter);
             TextRenderer.DrawText(e.Graphics, list.Items[e.Index].ToString(), Font, text,
                                   selected ? Gold : Ink, TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
             if ((e.State & DrawItemState.Focus) != 0) e.DrawFocusRectangle();
+        }
+
+        private Rectangle AddOnsButtonBounds(Rectangle row)
+        {
+            int padding = Math.Max(5, row.Height / 6);
+            int width = TextRenderer.MeasureText("AddOns", Font).Width + 2 * padding;
+            int right = Math.Min(row.Right, list.ClientSize.Width);
+            return new Rectangle(right - width - padding, row.Top + padding, width, row.Height - 2 * padding);
+        }
+
+        private void OpenAddOns(Client client)
+        {
+            try
+            {
+                string folder = store.AddOnsFolder(client);
+                using (Process explorer = Process.Start(new ProcessStartInfo(folder) { UseShellExecute = true, Verb = "open" })) { }
+            }
+            catch (Exception e) { ShowError(e); }
         }
 
         private void RefreshClients(int index)
@@ -241,7 +412,55 @@ namespace WrathLauncher
         {
             var client = list.SelectedItem as Client;
             launch.Enabled = edit.Enabled = remove.Enabled = client != null;
-            details.Text = client == null ? "Add a client to get started." : store.Resolve(client.Path);
+            RealmStatus realm;
+            details.Text = client == null ? "Add a client to get started." : store.Resolve(client.Path) +
+                Environment.NewLine + (realms.TryGetValue(client, out realm) ? realm.Detail : "Checking realm...");
+        }
+
+        private async void RefreshRealms()
+        {
+            if (checkingRealms || IsDisposed) return;
+            checkingRealms = true;
+            Client[] snapshot = clients.ToArray();
+            try
+            {
+                var results = await Task.Run(async delegate
+                {
+                    var resultsByClient = new Dictionary<Client, RealmStatus>();
+                    var checks = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+                    foreach (Client client in snapshot)
+                    {
+                        try
+                        {
+                            var endpoint = RealmEndpoint.Read(Path.GetDirectoryName(store.Resolve(client.Path)));
+                            if (endpoint == null)
+                            {
+                                resultsByClient[client] = new RealmStatus { Text = "Unknown", Detail = "No server found in realmlist.wtf." };
+                                continue;
+                            }
+                            bool reachable;
+                            if (!checks.TryGetValue(endpoint.Address, out reachable))
+                            {
+                                reachable = await endpoint.IsReachable().ConfigureAwait(false);
+                                checks[endpoint.Address] = reachable;
+                            }
+                            var text = reachable ? "Online" : "Offline";
+                            resultsByClient[client] = new RealmStatus { Text = text, Detail = endpoint.Address + " - " + text };
+                        }
+                        catch (Exception error)
+                        {
+                            resultsByClient[client] = new RealmStatus { Text = "Unknown", Detail = error.Message };
+                        }
+                    }
+                    return resultsByClient;
+                });
+                if (IsDisposed) return;
+                realms = results;
+                list.Invalidate();
+                UpdateSelection();
+            }
+            finally { checkingRealms = false; }
+            if (!IsDisposed && !clients.SequenceEqual(snapshot)) RefreshRealms();
         }
 
         private void ChangeClient(int index)
@@ -271,7 +490,7 @@ namespace WrathLauncher
 
         private void Save(List<Client> updated, int index)
         {
-            try { store.Write(updated); clients = updated; RefreshClients(index); status.Text = "Client list saved."; }
+            try { store.Write(updated); clients = updated; RefreshClients(index); RefreshRealms(); status.Text = "Client list saved."; }
             catch (Exception e) { ShowError(e); }
         }
 
